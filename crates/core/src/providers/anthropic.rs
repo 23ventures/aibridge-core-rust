@@ -223,6 +223,7 @@ impl ProviderAdapter for AnthropicAdapter {
             usage: Usage::default(),
             held_text: request.response_format.is_some().then(String::new),
             tool_called: false,
+            input_sent: false,
         })
     }
 
@@ -277,6 +278,8 @@ struct AnthropicStreamParser {
     /// Structured output only: text is held back, and sent at the end if the tool wasn't called.
     held_text: Option<String>,
     tool_called: bool,
+    /// Some of the tool's input was sent.
+    input_sent: bool,
 }
 
 impl StreamParser for AnthropicStreamParser {
@@ -296,6 +299,10 @@ impl StreamParser for AnthropicStreamParser {
                 let empty = Map::new();
                 self.usage = usage(message.get("usage").and_then(Value::as_object).unwrap_or(&empty), None);
             }
+            "content_block_start" => {
+                self.tool_called |=
+                    obj_field(&payload, "content_block").get("type").and_then(Value::as_str) == Some("tool_use");
+            }
             "content_block_delta" => {
                 let delta = obj_field(&payload, "delta");
                 let field = match delta.get("type").and_then(Value::as_str) {
@@ -305,7 +312,7 @@ impl StreamParser for AnthropicStreamParser {
                 };
                 if let Some(text) = delta.get(field).and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     if field == "partial_json" {
-                        self.tool_called = true;
+                        self.input_sent = true;
                     } else if let Some(held) = &mut self.held_text {
                         held.push_str(text);
                         return Ok(Vec::new());
@@ -318,9 +325,14 @@ impl StreamParser for AnthropicStreamParser {
                     self.finish_reason = finish(Some(reason));
                 }
                 self.usage = usage(obj_field(&payload, "usage"), Some(self.usage));
-                let held = self.held_text.as_mut().map(std::mem::take).unwrap_or_default();
-                if !held.is_empty() && !self.tool_called {
-                    return Ok(vec![StreamEvent::delta(&held)]);
+                if let Some(held) = self.held_text.as_mut().map(std::mem::take) {
+                    if self.tool_called && !self.input_sent {
+                        self.input_sent = true;
+                        return Ok(vec![StreamEvent::delta("{}")]); // called with no input, as in parse_chat
+                    }
+                    if !self.tool_called && !held.is_empty() {
+                        return Ok(vec![StreamEvent::delta(&held)]);
+                    }
                 }
             }
             _ => {}
@@ -359,6 +371,7 @@ mod tests {
             "claude-opus-5-6",
             "claude-haiku-5-5",
             "claude-fable-5-2",
+            "claude-mythos-5-2",
             "opus-10-2",
             "opus-5-",
             "sonnet-4-5x",
@@ -380,7 +393,9 @@ mod tests {
 
     #[test]
     fn structured_output_without_a_forced_tool() {
-        for model in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+        for model in
+            ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-mythos-5-2"]
+        {
             assert!(refuses_forced_tools(model), "{model}");
         }
         for model in ["claude-opus-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-opus-4-20250514"] {
@@ -410,7 +425,12 @@ mod tests {
             events.iter().flat_map(|e| parser.feed(None, e).unwrap()).collect::<Vec<_>>()
         };
         let (preamble, call) = (delta("text_delta", "text", "Sure:"), delta("input_json_delta", "partial_json", "{}"));
-        assert_eq!(stream(&[&preamble, &call, &end]), vec![StreamEvent::delta("{}")]);
+        let start =
+            json!({"type": "content_block_start", "content_block": {"type": "tool_use", "input": {}}}).to_string();
+        let call = call.replace("{}", "{ }");
+        assert_eq!(stream(&[&preamble, &start, &call, &end]), vec![StreamEvent::delta("{ }")]);
+        // A tool called with no input sends no input deltas.
+        assert_eq!(stream(&[&preamble, &start, &end]), vec![StreamEvent::delta("{}")]);
         assert_eq!(stream(&[&preamble, &end]), vec![StreamEvent::delta("Sure:")]);
     }
 
