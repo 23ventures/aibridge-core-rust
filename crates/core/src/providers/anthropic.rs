@@ -38,23 +38,31 @@ impl Default for AnthropicAdapter {
     }
 }
 
-/// Opus 4.6+ and Sonnet 4.5+ reject a custom temperature.
-///
-/// Same matching as the reference regex `(opus|sonnet)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)`: date
-/// suffixes such as `-20250514` are not minor versions.
+/// Opus 4.6+, Sonnet 4.5+, Haiku 5.5+ and every Fable and Mythos reject a custom temperature.
 pub fn skips_temperature(model: &str) -> bool {
+    at_least(model, &[("opus", (4, 6)), ("sonnet", (4, 5)), ("haiku", (5, 5)), ("fable", (0, 0)), ("mythos", (0, 0))])
+}
+
+/// Opus 5.5+, Sonnet 5.5+ and every Fable and Mythos reject a forced tool (`tool_choice` of type
+/// `tool` or `any`): they always think first.
+pub fn refuses_forced_tools(model: &str) -> bool {
+    at_least(model, &[("opus", (5, 5)), ("sonnet", (5, 5)), ("fable", (0, 0)), ("mythos", (0, 0))])
+}
+
+/// Whether `model` is one of these families at or above its version.
+///
+/// For each `<family>-` in the name, same matching as the reference regex
+/// `(opus|sonnet)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)`: date suffixes such as `-20250514` are not
+/// minor versions.
+fn at_least(model: &str, families: &[(&str, (u32, u32))]) -> bool {
     for (index, _) in model.char_indices() {
         let rest = &model[index..];
-        let (family, after) = if let Some(after) = rest.strip_prefix("opus-") {
-            ("opus", after)
-        } else if let Some(after) = rest.strip_prefix("sonnet-") {
-            ("sonnet", after)
-        } else {
-            continue;
-        };
-        if let Some((major, minor)) = parse_version(after) {
-            let threshold = if family == "opus" { (4, 6) } else { (4, 5) };
-            return (major, minor) >= threshold;
+        let found = families
+            .iter()
+            .find_map(|(family, threshold)| Some((rest.strip_prefix(family)?.strip_prefix('-')?, *threshold)));
+        let Some((after, threshold)) = found else { continue };
+        if let Some(version) = parse_version(after) {
+            return version >= threshold;
         }
     }
     false
@@ -81,6 +89,23 @@ fn parse_version(text: &str) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Adds "answer with this tool" to the system prompt (text or blocks), last, so that cache
+/// breakpoints before it stay where they are.
+fn ask_for_tool(body: &mut Map<String, Value>, name: &str) {
+    let ask = format!(
+        "You must answer by calling the `{name}` tool exactly once. Don't write any text outside the tool call."
+    );
+    let system = match body.shift_remove("system") {
+        Some(Value::Array(mut blocks)) => {
+            blocks.push(json!({"type": "text", "text": ask}));
+            Value::Array(blocks)
+        }
+        Some(Value::String(text)) if !text.is_empty() => json!(format!("{text}\n\n{ask}")),
+        _ => json!(ask),
+    };
+    body.insert("system".into(), system);
 }
 
 impl AnthropicAdapter {
@@ -152,7 +177,12 @@ impl ProviderAdapter for AnthropicAdapter {
                 "tools".into(),
                 json!([{"name": format.name, "description": format.description, "input_schema": format.json_schema()}]),
             );
-            body.insert("tool_choice".into(), json!({"type": "tool", "name": format.name}));
+            if refuses_forced_tools(&request.model) {
+                body.insert("tool_choice".into(), json!({"type": "auto"}));
+                ask_for_tool(&mut body, &format.name);
+            } else {
+                body.insert("tool_choice".into(), json!({"type": "tool", "name": format.name}));
+            }
         }
         if stream {
             body.insert("stream".into(), json!(true));
@@ -171,8 +201,8 @@ impl ProviderAdapter for AnthropicAdapter {
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|block| block.get("text").and_then(Value::as_str))
             .collect();
-        if text.is_empty() {
-            // structured output: the forced tool's input is the reply
+        if text.is_empty() || request.response_format.is_some() {
+            // structured output: the tool's input is the reply, whatever text came with it
             if let Some(tool) = blocks.iter().find(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")) {
                 text = py_json_dumps(truthy(tool.get("input")).unwrap_or(&json!({})));
             }
@@ -191,6 +221,8 @@ impl ProviderAdapter for AnthropicAdapter {
             model: request.model.clone(),
             finish_reason: None,
             usage: Usage::default(),
+            held_text: request.response_format.is_some().then(String::new),
+            tool_called: false,
         })
     }
 
@@ -242,6 +274,9 @@ struct AnthropicStreamParser {
     model: String,
     finish_reason: Option<FinishReason>,
     usage: Usage,
+    /// Structured output only: text is held back, and sent at the end if the tool wasn't called.
+    held_text: Option<String>,
+    tool_called: bool,
 }
 
 impl StreamParser for AnthropicStreamParser {
@@ -269,6 +304,12 @@ impl StreamParser for AnthropicStreamParser {
                     _ => return Ok(Vec::new()),
                 };
                 if let Some(text) = delta.get(field).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    if field == "partial_json" {
+                        self.tool_called = true;
+                    } else if let Some(held) = &mut self.held_text {
+                        held.push_str(text);
+                        return Ok(Vec::new());
+                    }
                     return Ok(vec![StreamEvent::delta(text)]);
                 }
             }
@@ -277,6 +318,10 @@ impl StreamParser for AnthropicStreamParser {
                     self.finish_reason = finish(Some(reason));
                 }
                 self.usage = usage(obj_field(&payload, "usage"), Some(self.usage));
+                let held = self.held_text.as_mut().map(std::mem::take).unwrap_or_default();
+                if !held.is_empty() && !self.tool_called {
+                    return Ok(vec![StreamEvent::delta(&held)]);
+                }
             }
             _ => {}
         }
@@ -311,6 +356,9 @@ mod tests {
             "claude-sonnet-4-5-20250929",
             "claude-opus-5",
             "claude-sonnet-5-1",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
             "opus-10-2",
             "opus-5-",
             "sonnet-4-5x",
@@ -328,6 +376,42 @@ mod tests {
         ] {
             assert!(!skips_temperature(model), "{model}");
         }
+    }
+
+    #[test]
+    fn structured_output_without_a_forced_tool() {
+        for model in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            assert!(refuses_forced_tools(model), "{model}");
+        }
+        for model in ["claude-opus-5", "claude-sonnet-4-6", "claude-haiku-5-5", "claude-opus-4-20250514"] {
+            assert!(!refuses_forced_tools(model), "{model}");
+        }
+        let adapter = AnthropicAdapter::default();
+        let messages = vec![ChatMessage::new(Role::System, "Be brief.").cached(), ChatMessage::new(Role::User, "q")];
+        let request = ChatRequest::new("claude-opus-5-6", messages).with_response_format(ResponseFormat::default());
+        let body = adapter.chat_call(&request, "k", None, false).unwrap().json.unwrap();
+        assert_eq!(body["tool_choice"], json!({"type": "auto"}));
+        assert!(body["system"][0].get("cache_control").is_some());
+        assert!(body["system"][1]["text"].as_str().unwrap().contains("`Give_Information`"));
+
+        // Text beside the tool call is not part of the answer; text instead of it is.
+        let text = json!({"type": "text", "text": "Sure:"});
+        let tool = json!({"type": "tool_use", "input": {"n": 1}});
+        let parse = |content: Value| adapter.parse_chat(&json!({"content": content}), &request).unwrap().text;
+        assert_eq!(parse(json!([text, tool])), "{\"n\": 1}");
+        assert_eq!(parse(json!([text])), "Sure:");
+
+        let delta = |kind: &str, field: &str, value: &str| {
+            json!({"type": "content_block_delta", "delta": {"type": kind, field: value}}).to_string()
+        };
+        let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}).to_string();
+        let stream = |events: &[&String]| {
+            let mut parser = adapter.stream_parser(&request);
+            events.iter().flat_map(|e| parser.feed(None, e).unwrap()).collect::<Vec<_>>()
+        };
+        let (preamble, call) = (delta("text_delta", "text", "Sure:"), delta("input_json_delta", "partial_json", "{}"));
+        assert_eq!(stream(&[&preamble, &call, &end]), vec![StreamEvent::delta("{}")]);
+        assert_eq!(stream(&[&preamble, &end]), vec![StreamEvent::delta("Sure:")]);
     }
 
     #[test]
