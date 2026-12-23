@@ -141,7 +141,11 @@ impl OpenAiCompatibleAdapter {
     }
 
     fn apply_structured(&self, body: &mut Map<String, Value>, request: &ChatRequest) {
-        let (Some(format), Some(mode)) = (&request.response_format, self.structured) else { return };
+        let (Some(format), Some(mut mode)) = (&request.response_format, self.structured) else { return };
+        // OpenAI refuses tools on GPT-6 in Chat Completions unless reasoning is off.
+        if matches!(self.rules, Rules::OpenAi) && request.model.starts_with("gpt-6") {
+            mode = Structured::JsonSchema;
+        }
         match mode {
             Structured::JsonObject => {
                 body.insert("response_format".into(), json!({"type": "json_object"}));
@@ -192,6 +196,11 @@ impl OpenAiCompatibleAdapter {
 
 /// Reasoning models: the efforts each family accepts, for `reasoning_effort = "lowest"`.
 const OPENAI_EFFORTS: &[(&str, &[&str])] = &[
+    // GPT-6 Luna, Sol and 6.1 Terra can turn reasoning off; the other GPT-6 models can't.
+    ("gpt-6-luna", &["none", "low", "medium", "high"]),
+    ("gpt-6-sol", &["none", "low", "medium", "high"]),
+    ("gpt-6.1-terra", &["none", "low", "medium", "high"]),
+    ("gpt-6", &["low", "medium", "high"]),
     ("gpt-5.6", &["none", "low", "medium", "high"]),
     ("gpt-5.4", &["none", "low", "medium", "high"]),
     ("gpt-5.2", &["none", "low", "medium", "high"]),
@@ -211,10 +220,12 @@ fn effort_family(model: &str) -> Option<&'static [&'static str]> {
     families.into_iter().find(|(prefix, _)| model.starts_with(prefix)).map(|(_, allowed)| *allowed)
 }
 
-/// gpt-5 and the o-series take no temperature and think before answering.
+/// gpt-5, gpt-6 and the o-series take no temperature and think before answering.
 pub fn is_openai_reasoning_model(model: &str) -> bool {
     let mut chars = model.chars();
-    model.starts_with("gpt-5") || (chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit()))
+    model.starts_with("gpt-5")
+        || model.starts_with("gpt-6")
+        || (chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit()))
 }
 
 fn tune_openai(body: &mut Map<String, Value>, request: &ChatRequest) {
@@ -790,6 +801,8 @@ mod tests {
         let cases = [
             ("gpt-5.1-mini", Some("none")),
             ("gpt-5", Some("minimal")),
+            ("gpt-6-luna", Some("none")),
+            ("gpt-6.2-sol", Some("low")),
             ("o3-mini", Some("low")),
             ("o1-mini", None),
             ("gpt-4o", None),
@@ -810,6 +823,11 @@ mod tests {
         let b = body(&by_id("openai"), &req);
         assert_eq!(b["tools"][0]["function"]["parameters"], schema);
         assert_eq!(b["tool_choice"], "auto");
+        let mut gpt_6 = req.clone();
+        gpt_6.model = "gpt-6-luna".into();
+        let b = body(&by_id("openai"), &gpt_6);
+        assert!(b.get("tools").is_none());
+        assert_eq!(b["response_format"]["json_schema"]["schema"], schema);
         let b = body(&by_id("nvidia"), &req);
         assert_eq!(b["tool_choice"], json!({"type": "function", "function": {"name": "Give_Information"}}));
         let mut kimi_req = req.clone();
